@@ -11,6 +11,7 @@ import io
 import json
 import subprocess
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timezone
 from pathlib import Path
 
@@ -35,24 +36,61 @@ EXT_LANG = {
     ".m": "Objective-C", ".mm": "Objective-C++", ".zig": "Zig",
 }
 VENDORED = ("node_modules/", "vendor/", "dist/", "build/", "third_party/", "target/")
+LOCKFILES = {"package-lock.json", "yarn.lock", "pnpm-lock.yaml", "Cargo.lock", "go.sum", "poetry.lock", "uv.lock"}
+# Line categories (lines added per file). Files matching none of them (images, lockfiles, vendored, unknown) don't count.
+CATEGORIES = ("code", "tests", "docs", "data", "config")
+DOC_EXT = {".md", ".mdx", ".rst", ".txt", ".adoc"}
+DATA_EXT = {".json", ".jsonl", ".ndjson", ".csv", ".tsv", ".xml", ".sql", ".geojson"}
+CONFIG_EXT = {".yml", ".yaml", ".toml", ".ini", ".cfg", ".conf", ".env", ".properties"}
+CONFIG_NAMES = {"package.json", "tsconfig.json", "composer.json", "Dockerfile", "Makefile", ".gitignore", ".dockerignore", ".editorconfig"}
+TEST_MARKERS = ("/test/", "/tests/", "/__tests__/", "/spec/", "_test.", ".test.", ".spec.", "/test_")
 
 
 def git(repo, *args):
     return subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True, encoding="utf-8", check=True).stdout
 
 
+def generated(path):
+    return ".min." in path or Path(path).name in LOCKFILES or any(f"/{v}" in f"/{path}" for v in VENDORED)
+
+
+def category(path):
+    p, name, ext = f"/{path.lower()}", Path(path).name, Path(path).suffix.lower()
+    if generated(path):
+        return None
+    if name in CONFIG_NAMES or ext in CONFIG_EXT:
+        return "config"
+    if ext in EXT_LANG:
+        return "tests" if any(m in p for m in TEST_MARKERS) else "code"
+    if ext in DOC_EXT or name.upper() in {"LICENSE", "README", "CHANGELOG"}:
+        return "docs"
+    if ext in DATA_EXT:
+        return "data"
+    return None
+
+
 def scan_local(repo, authors):
-    """Your commits in `repo` this year, and the clone's language byte share at HEAD."""
-    log = git(repo, "log", "--all", "--no-merges", f"--since={YEAR}-01-01", f"--until={YEAR + 1}-01-01", "--format=%ae")
-    commits = sum(1 for e in log.split() if e.lower() in authors)
+    """Your commits and lines added per category in `repo` this year, and the clone's language byte share at HEAD."""
+    log = git(repo, "log", "--all", "--no-merges", f"--since={YEAR}-01-01", f"--until={YEAR + 1}-01-01", "--format=%x00%ae", "--numstat")
+    commits, lines = 0, dict.fromkeys(CATEGORIES, 0)
+    for entry in log.split("\0")[1:]:
+        email, *stats = entry.strip().splitlines()
+        if email.lower() not in authors:
+            continue
+        commits += 1
+        for stat in filter(None, stats):  # git puts a blank line between header and numstat
+            added, _, path = stat.split("\t", 2)
+            cat = category(path)
+            if added != "-" and cat:  # "-" = binary file
+                lines[cat] += int(added)
     sizes = {}
     for line in git(repo, "ls-tree", "-r", "-l", "HEAD").splitlines():
         meta, path = line.split("\t", 1)
         lang = EXT_LANG.get(Path(path).suffix.lower())
-        if lang and meta.split()[3] != "-" and ".min." not in path and not any(f"/{v}" in f"/{path}" for v in VENDORED):
+        if lang and meta.split()[3] != "-" and not generated(path):
             sizes[lang] = sizes.get(lang, 0) + int(meta.split()[3])
     remote = git(repo, "remote", "get-url", "origin").strip().removesuffix(".git").split("github.com/")[-1]
-    return remote, commits, sizes
+    return remote, commits, lines, sizes
 
 
 # ---------------------------------------------------------------- data
@@ -73,10 +111,9 @@ def fetch():
     end = min(datetime.now(timezone.utc), datetime(YEAR + 1, 1, 1, tzinfo=timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ")
     v = gql(
         """query($from: DateTime!, $to: DateTime!) { viewer {
-          login avatarUrl
+          id login avatarUrl
           contributionsCollection(from: $from, to: $to) {
             totalCommitContributions restrictedContributionsCount
-            totalPullRequestContributions totalIssueContributions totalPullRequestReviewContributions
             commitContributionsByRepository(maxRepositories: 100) {
               repository { nameWithOwner isPrivate stargazerCount languages(first: 10) { edges { size node { name } } } }
               contributions { totalCount }
@@ -124,14 +161,53 @@ def fetch():
     local = []
     for repo in ARGS.repo:
         authors = {a.lower() for a in ARGS.author} or {git(repo, "config", "user.email").strip().lower()}
-        name, commits, sizes = scan_local(repo, authors)
+        name, commits, lines, sizes = scan_local(repo, authors)
         if name.lower() in seen:
             print(f"skip {repo}: GitHub already reports {name}")
             continue
         total = sum(sizes.values()) or 1
         for lang, size in sizes.items():
             langs[lang] = langs.get(lang, 0) + commits * size / total
-        local.append({"repo": name, "commits": commits})
+        local.append({"repo": name, "commits": commits, "lines": lines})
+
+    # Lines in repos GitHub reports: your non-merge commits on each default branch, split per file over REST
+    # (GraphQL only gives a commit's total). Fetched in parallel; one request per commit.
+    lines = dict.fromkeys(CATEGORIES, 0)
+    for l in local:
+        for cat, n in l["lines"].items():
+            lines[cat] += n
+    shas = []
+    for r in cc["commitContributionsByRepository"]:
+        owner, name = r["repository"]["nameWithOwner"].split("/")
+        after = None
+        while True:
+            ref = gql(
+                """query($o: String!, $n: String!, $id: ID!, $since: GitTimestamp!, $until: GitTimestamp!, $after: String) {
+                  repository(owner: $o, name: $n) { defaultBranchRef { target { ... on Commit {
+                    history(first: 100, after: $after, author: {id: $id}, since: $since, until: $until) {
+                      pageInfo { hasNextPage endCursor } nodes { oid parents { totalCount } } } } } } } }""",
+                o=owner, n=name, id=v["id"], since=start, until=end, after=after,
+            )["repository"]["defaultBranchRef"]
+            if not ref:
+                break
+            h = ref["target"]["history"]
+            # Merge commits are skipped: mostly other people's work.
+            shas += [f"repos/{owner}/{name}/commits/{c['oid']}" for c in h["nodes"] if c["parents"]["totalCount"] == 1]
+            if not h["pageInfo"]["hasNextPage"]:
+                break
+            after = h["pageInfo"]["endCursor"]
+
+    def commit_files(url):  # paginated: GitHub returns at most 300 files per page
+        out = subprocess.run(["gh", "api", "--paginate", url, "--jq", '.files[] | "\\(.additions)\\t\\(.filename)"'],
+                             capture_output=True, text=True, encoding="utf-8", check=True).stdout
+        return [line.split("\t", 1) for line in out.splitlines()]
+
+    with ThreadPoolExecutor(8) as pool:
+        for files in pool.map(commit_files, shas):
+            for added, path in files:
+                cat = category(path)
+                if cat:
+                    lines[cat] += int(added)
 
     # Stars also include repos owned by others (e.g. your orgs) that you committed to this year.
     committed = {r["repository"]["nameWithOwner"]: r["repository"]["stargazerCount"] for r in cc["commitContributionsByRepository"]}
@@ -154,10 +230,9 @@ def fetch():
         "commits": cc["totalCommitContributions"],
         "privateCommits": sum(r["contributions"]["totalCount"] for r in cc["commitContributionsByRepository"] if r["repository"]["isPrivate"]),
         "restricted": cc["restrictedContributionsCount"],
-        "localRepos": local,  # these commits are already inside "restricted"; used only for languages
-        "pullRequests": cc["totalPullRequestContributions"],
-        "issues": cc["totalIssueContributions"],
-        "reviews": cc["totalPullRequestReviewContributions"],
+        "localRepos": local,  # these commits are already inside "restricted"; not in the calendar twice
+        "commitsAuthored": cc["totalCommitContributions"] + sum(l["commits"] for l in local),
+        "lines": lines,  # lines added per category
         "stars": stars,
         "orgStars": org_stars,  # included in "stars"
         "reposOwned": owned,
@@ -202,6 +277,10 @@ def fit(draw, text, path, size, max_w):
     return font(path, size)
 
 
+def compact(n):
+    return f"{n / 1e6:.1f}M" if n >= 1_000_000 else f"{n / 1e3:.0f}K" if n >= 100_000 else f"{n:,}"
+
+
 def spaced(draw, xy, text, f, fill, spacing=6):
     x, y = xy
     for ch in text:
@@ -239,67 +318,81 @@ def render(d):
     dr.text((px + 26, 216), pill, font=label, fill=INK)
 
     # Contributions tile with monthly bars
-    dr.rounded_rectangle((45, 335, 602, 782), 44, fill=LIME)
-    spaced(dr, (82, 375), "CONTRIBUTIONS", label, INK)
-    dr.text((82, 450), f"{d['contributions']:,}", font=fit(dr, f"{d['contributions']:,}", DISPLAY, 150, 480), fill=INK)
+    dr.rounded_rectangle((45, 335, 602, 740), 44, fill=LIME)
+    spaced(dr, (82, 372), "CONTRIBUTIONS", label, INK)
+    dr.text((82, 580), f"{d['contributions']:,}", font=fit(dr, f"{d['contributions']:,}", DISPLAY, 150, 480), fill=INK, anchor="ls")
     peak = max(d["months"]) or 1
     for i, m in enumerate(d["months"]):
         x0 = 82 + i * 41
-        h = max(8, round(110 * m / peak))
-        dr.rounded_rectangle((x0, 748 - h, x0 + 32, 748), 6, fill=INK if i == d["bestMonth"] else "#8fae1f")
+        h = max(8, round(80 * m / peak))
+        dr.rounded_rectangle((x0, 706 - h, x0 + 32, 706), 6, fill=INK if i == d["bestMonth"] else "#8fae1f")
 
     # Streak tile
-    dr.rounded_rectangle((628, 335, 1038, 782), 44, fill=PINK)
-    spaced(dr, (667, 375), "STREAK", label, INK)
-    dr.text((667, 590), str(d["longestStreak"]), font=fit(dr, str(d["longestStreak"]), DISPLAY, 170, 340), fill=INK, anchor="ls")
-    dr.text((667, 612), "days in a row", font=font(BOLD, 42), fill=INK)
+    dr.rounded_rectangle((628, 335, 1038, 740), 44, fill=PINK)
+    spaced(dr, (667, 372), "STREAK", label, INK)
+    dr.text((667, 545), str(d["longestStreak"]), font=fit(dr, str(d["longestStreak"]), DISPLAY, 160, 340), fill=INK, anchor="ls")
+    dr.text((667, 565), "days in a row", font=font(BOLD, 42), fill=INK)
     for i in range(7):
-        dr.rounded_rectangle((667 + i * 41, 713, 701 + i * 41, 747), 8, fill=INK)
+        dr.rounded_rectangle((667 + i * 41, 672, 701 + i * 41, 706), 8, fill=INK)
 
     # Best month / best day / stars
     for box, color, title, value, fg in [
-        ((45, 808, 388, 1110), LAVENDER, "BEST MONTH", MONTHS[d["bestMonth"]], INK),
-        ((414, 808, 713, 1110), ORANGE, "BEST DAY", WEEKDAYS[d["bestWeekday"]], INK),
-        ((739, 808, 1038, 1110), BLUE, "STARS", f"{d['stars']:,}", PAPER),
+        ((45, 762, 388, 1030), LAVENDER, "BEST MONTH", MONTHS[d["bestMonth"]], INK),
+        ((414, 762, 713, 1030), ORANGE, "BEST DAY", WEEKDAYS[d["bestWeekday"]], INK),
+        ((739, 762, 1038, 1030), BLUE, "STARS", f"{d['stars']:,}", PAPER),
     ]:
         x0, y0, x1, y1 = box
         dr.rounded_rectangle(box, 44, fill=color)
-        spaced(dr, (x0 + 37, y0 + 40), title, label, fg)
-        f = fit(dr, value, DISPLAY, 110 if title == "BEST DAY" else 64, x1 - x0 - 74)
-        dr.text((x0 + 37, y1 - 50), value, font=f, fill=fg, anchor="ls")
-    cx, cy = 972, 875  # four-point star
-    dr.polygon([(cx, cy - 42), (cx + 9, cy - 9), (cx + 42, cy), (cx + 9, cy + 9), (cx, cy + 42), (cx - 9, cy + 9), (cx - 42, cy), (cx - 9, cy - 9)], fill=PAPER)
+        spaced(dr, (x0 + 37, y0 + 36), title, label, fg)
+        f = fit(dr, value, DISPLAY, 100 if title == "BEST DAY" else 64, x1 - x0 - 74)
+        dr.text((x0 + 37, y1 - 42), value, font=f, fill=fg, anchor="ls")
+    cx, cy = 975, 822  # four-point star
+    dr.polygon([(cx, cy - 38), (cx + 8, cy - 8), (cx + 38, cy), (cx + 8, cy + 8), (cx, cy + 38), (cx - 8, cy + 8), (cx - 38, cy), (cx - 8, cy - 8)], fill=PAPER)
 
     # Languages
-    spaced(dr, (50, 1165), "LANGUAGES", label, PAPER)
+    spaced(dr, (50, 1068), "LANGUAGES", label, PAPER)
     langs = d["languages"]
     if langs:
         top = langs[0][0]
-        dr.text((1030, 1195), top, font=fit(dr, top, DISPLAY, 52, 600), fill=PAPER, anchor="rs")
-        bar = Image.new("RGB", (980, 44), BG)
+        dr.text((1030, 1098), top, font=fit(dr, top, DISPLAY, 48, 600), fill=PAPER, anchor="rs")
+        bar = Image.new("RGB", (980, 40), BG)
         bd, x, total = ImageDraw.Draw(bar), 0, sum(p for _, p in langs) or 1
         for i, (_, p) in enumerate(langs):
             w = round(980 * p / total) if i < len(langs) - 1 else 980 - x
-            bd.rectangle((x, 0, x + w, 44), fill=PALETTE[i])
+            bd.rectangle((x, 0, x + w, 40), fill=PALETTE[i])
             x += w
         m = Image.new("L", bar.size, 0)
-        ImageDraw.Draw(m).rounded_rectangle((0, 0, 980, 44), 14, fill=255)
-        im.paste(bar, (50, 1222), m)
-        lf, x, y = font(MONO, 32), 50, 1294
+        ImageDraw.Draw(m).rounded_rectangle((0, 0, 980, 40), 14, fill=255)
+        im.paste(bar, (50, 1118), m)
+        lf, x, y = font(MONO, 30), 50, 1182
         for i, (name, p) in enumerate(langs):
             text = f"{name} {p}%"
             w = 40 + dr.textlength(text, font=lf)
             if x + w > 1030:
-                x, y = 50, y + 54
+                x, y = 50, y + 50
             dr.rounded_rectangle((x, y + 2, x + 26, y + 28), 5, fill=PALETTE[i])
             dr.text((x + 38, y), text, font=lf, fill=PAPER)
             x += w + 30
 
+    # Activity grid: 2 rows x 3 cells
+    small = font(MONO, 22)
+    ln = d["lines"]
+    stats = [
+        ("COMMITS", d["commitsAuthored"]), ("LINES OF CODE", ln["code"]), ("LINES OF TESTS", ln["tests"]),
+        ("LINES OF DOCS", ln["docs"]), ("LINES OF DATA", ln["data"]), ("LINES OF CONFIG", ln["config"]),
+    ]
+    cw = (993 - 2 * 14) / 3
+    for i, (title, n) in enumerate(stats):
+        x0, y0 = 45 + (i % 3) * (cw + 14), 1290 + (i // 3) * 102
+        dr.rounded_rectangle((x0, y0, x0 + cw, y0 + 88), 24, fill="#1c1c1c")
+        spaced(dr, (x0 + 22, y0 + 14), title, small, "#bdbab3", 3)
+        dr.text((x0 + 22, y0 + 76), compact(n), font=fit(dr, compact(n), DISPLAY, 38, cw - 44), fill=PAPER, anchor="ls")
+
     # Power level
     tier = [name for floor, name in TIERS if d["contributions"] >= floor][-1]
-    dr.rounded_rectangle((45, 1422, 1038, 1537), 44, outline=PAPER, width=4)
-    spaced(dr, (84, 1464), "POWER LEVEL", label, PAPER)
-    dr.text((998, 1500), tier, font=fit(dr, tier, DISPLAY, 56, 560), fill=PAPER, anchor="rs")
+    dr.rounded_rectangle((45, 1512, 1038, 1612), 40, outline=PAPER, width=4)
+    spaced(dr, (84, 1546), "POWER LEVEL", label, PAPER)
+    dr.text((998, 1582), tier, font=fit(dr, tier, DISPLAY, 50, 560), fill=PAPER, anchor="rs")
 
     # Heatmap: one column per week, one row per weekday (Sunday on top, like GitHub)
     first = date(d["year"], 1, 1)
@@ -311,7 +404,7 @@ def render(d):
     for i, c in enumerate(d["days"]):
         col, row = (i + offset) // 7, (i + offset) % 7
         lvl = 0 if c == 0 else 1 + sum(c >= t for t in q)
-        x0, y0 = 45 + col * (cell + gap), 1565 + row * (cell + gap)
+        x0, y0 = 45 + col * (cell + gap), 1645 + row * (cell + gap)
         dr.rounded_rectangle((x0, y0, x0 + cell, y0 + cell), 3, fill=greens[lvl])
 
     # Footer
@@ -327,8 +420,9 @@ if __name__ == "__main__":
     out = HERE / f"wrapped-{YEAR}.png"
     render(data).save(out)
     print(f"@{data['login']} {YEAR}: {data['contributions']:,} contributions "
-          f"({data['commits']:,} commits, {data['restricted']:,} private/restricted, "
-          f"{data['pullRequests']} PRs, {data['issues']} issues, {data['reviews']} reviews)")
+          f"({data['commits']:,} commits, {data['restricted']:,} private/restricted)")
+    print(f"commits authored {data['commitsAuthored']:,}, lines added "
+          f"{', '.join(f'{k} {n:,}' for k, n in data['lines'].items())}")
     print(f"owned repos {data['reposOwned']} ({data['privateReposOwned']} private), stars {data['stars']:,}, "
           f"local {', '.join(r['repo'] + ' ' + str(r['commits']) for r in data['localRepos']) or 'none'}\n"
           f"streak {data['longestStreak']}, languages {', '.join(f'{n} {p}%' for n, p in data['languages'])}")

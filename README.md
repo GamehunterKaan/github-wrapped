@@ -12,6 +12,8 @@ Everything runs on your machine with your own `gh` login. Nothing is uploaded an
 | Monthly bars, best month, best day, streak, heatmap | The same calendar, day by day |
 | Stars | Stars on repos you own (no forks) + repos owned by others (e.g. your orgs) you committed to that year |
 | Languages | Your commits that year, each repo's commits split by its language byte share |
+| Commits | Commits GitHub attributes to you that year, plus your commits in `--repo` clones |
+| Lines of code / tests / docs / data / config | Lines added in your non-merge commits, sorted per file: source files (test files by path, e.g. `tests/`, `*_test.go`, `*.spec.ts`), docs (`.md`, `.txt`, …), data (`.json`, `.csv`, …) and config (`.yml`, `.toml`, `Dockerfile`, …). Lockfiles, vendored, minified and binary files don't count. GitHub repos: default branch; clones: all branches |
 | Power level | Contributions: 0 Warming Up · 250 Regular · 750 Grinder · 1,500 Machine · 3,000 Unstoppable |
 
 ## Setup
@@ -44,10 +46,11 @@ Commits are matched by each clone's `git config user.email`. If you've committed
 python wrapped.py --repo ~/code/org-repo-a --author me@work.com --author me@home.com
 ```
 
-Clones of repos GitHub already reports by name are skipped, so nothing is counted twice. Local commits only feed the language split (and stars, if the repo is someone else's); the contribution total already includes them.
+Clones of repos GitHub already reports by name are skipped, so nothing is counted twice. Local commits feed commits, line counts, the language split and stars (if the repo is someone else's); the contribution total already includes them.
 
 ## Notes
 
+- Line counts need one API request per commit (run 8 at a time), so a busy year takes a minute or two. GitHub's API lists at most 3,000 files per commit; files beyond that aren't counted.
 - `data.json` and `wrapped-*.png` contain your private stats and are git-ignored.
 - Fonts: uses Arial Black / Arial Bold / Consolas Bold when available, falling back to Menlo or DejaVu on macOS and Linux.
 - If your org enforces SSO, authorize the GitHub CLI for it (`gh auth refresh`) or its private repos may be missing entirely.
