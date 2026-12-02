@@ -1,0 +1,57 @@
+# github-wrapped
+
+Your GitHub year as a shareable 1080×1920 image — generated locally, **including private repositories**.
+
+Everything runs on your machine with your own `gh` login. Nothing is uploaded anywhere; the only network calls are to the GitHub API and your avatar.
+
+## What's on the card
+
+| Tile | Source |
+|---|---|
+| Contributions | Your contribution calendar total for the year (commits, PRs, issues, reviews — public and private) |
+| Monthly bars, best month, best day, streak, heatmap | The same calendar, day by day |
+| Stars | Stars on repos you own (no forks) + repos owned by others (e.g. your orgs) you committed to that year |
+| Languages | Your commits that year, each repo's commits split by its language byte share |
+| Power level | Contributions: 0 Warming Up · 250 Regular · 750 Grinder · 1,500 Machine · 3,000 Unstoppable |
+
+## Setup
+
+Requires Python 3.10+ and the [GitHub CLI](https://cli.github.com/).
+
+```sh
+gh auth login            # needs the `repo` scope for private repos
+pip install -r requirements.txt
+```
+
+## Usage
+
+```sh
+python wrapped.py                 # current year -> wrapped-<year>.png + data.json
+python wrapped.py 2025            # a specific year
+```
+
+### Private organization repos
+
+GitHub often reports contributions to private org repos only as an anonymous count ("restricted contributions"), so they show up in your totals but not in the language split. Point the script at your local clones to attribute them:
+
+```sh
+python wrapped.py --repo ~/code/org-repo-a --repo ~/code/org-repo-b
+```
+
+Commits are matched by each clone's `git config user.email`. If you've committed under other emails, list them all:
+
+```sh
+python wrapped.py --repo ~/code/org-repo-a --author me@work.com --author me@home.com
+```
+
+Clones of repos GitHub already reports by name are skipped, so nothing is counted twice. Local commits only feed the language split (and stars, if the repo is someone else's); the contribution total already includes them.
+
+## Notes
+
+- `data.json` and `wrapped-*.png` contain your private stats and are git-ignored.
+- Fonts: uses Arial Black / Arial Bold / Consolas Bold when available, falling back to Menlo or DejaVu on macOS and Linux.
+- If your org enforces SSO, authorize the GitHub CLI for it (`gh auth refresh`) or its private repos may be missing entirely.
+
+## License
+
+MIT
