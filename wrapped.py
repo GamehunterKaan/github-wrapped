@@ -111,6 +111,18 @@ def calendar_stats(days, year):
 
 # ---------------------------------------------------------------- data
 
+def log(msg):
+    """Progress goes to stderr, so stdout stays the final summary."""
+    print(msg, file=sys.stderr, flush=True)
+
+
+def progress(done, total, what):
+    if sys.stderr.isatty():
+        print(f"\r  {done}/{total} {what}", end="\n" if done == total else "", file=sys.stderr, flush=True)
+    elif done == total or done % 100 == 0:
+        log(f"  {done}/{total} {what}")
+
+
 def gql(query, **variables):
     args = ["gh", "api", "graphql", "-f", f"query={query}"]
     for k, v in variables.items():
@@ -125,6 +137,7 @@ def gql(query, **variables):
 def fetch(year, repos, author_emails):
     start = f"{year}-01-01T00:00:00Z"
     end = min(datetime.now(timezone.utc), datetime(year + 1, 1, 1, tzinfo=timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    log(f"Fetching your {year} contributions from GitHub...")
     v = gql(
         """query($from: DateTime!, $to: DateTime!) { viewer {
           id login avatarUrl
@@ -140,7 +153,11 @@ def fetch(year, repos, author_emails):
     )["viewer"]
     cc = v["contributionsCollection"]
     by_repo = cc["commitContributionsByRepository"]
+    log(f"  @{v['login']}: {cc['contributionCalendar']['totalContributions']:,} contributions, "
+        f"{cc['totalCommitContributions']:,} commits in {len(by_repo)} repos, "
+        f"{cc['restrictedContributionsCount']:,} private contributions GitHub can't attribute to a repo")
 
+    log("Counting stars on your repos...")
     stars, owned, owned_private, after = 0, 0, 0, None
     while True:
         r = gql(
@@ -155,6 +172,7 @@ def fetch(year, repos, author_emails):
         if not r["pageInfo"]["hasNextPage"]:
             break
         after = r["pageInfo"]["endCursor"]
+    log(f"  {owned} repos ({owned_private} private, forks excluded), {stars:,} stars")
 
     days = [(d["date"], d["contributionCount"]) for w in cc["contributionCalendar"]["weeks"]
             for d in w["contributionDays"] if d["date"].startswith(str(year))]
@@ -172,10 +190,12 @@ def fetch(year, repos, author_emails):
     local, hours, lines = [], [0] * 24, dict.fromkeys(CATEGORIES, 0)
     for repo in repos:
         authors = {a.lower() for a in author_emails} or {git(repo, "config", "user.email").strip().lower()}
+        log(f"Scanning local clone {repo} for commits by {', '.join(sorted(authors))}...")
         name, commits, repo_hours, repo_lines, sizes = scan_local(repo, authors, year)
         if name.lower() in seen:
-            print(f"skip {repo}: GitHub already reports {name}")
+            log(f"  skipped: GitHub already reports {name}, so its commits are counted from there")
             continue
+        log(f"  {name}: {commits:,} commits, {sum(repo_lines.values()):,} lines added")
         total = sum(sizes.values()) or 1
         for lang, size in sizes.items():
             langs[lang] = langs.get(lang, 0) + commits * size / total
@@ -186,10 +206,11 @@ def fetch(year, repos, author_emails):
 
     # Repos GitHub reports: your non-merge commits on each default branch. Hours come from GraphQL (UTC, shown in
     # this machine's timezone); lines come from each commit's file list over REST, fetched in parallel and cached.
+    log(f"Listing your commits on the default branch of {len(by_repo)} repos...")
     shas = []
     for r in by_repo:
         owner, name = r["repository"]["nameWithOwner"].split("/")
-        after = None
+        before, after = len(shas), None
         while True:
             ref = gql(
                 """query($o: String!, $n: String!, $id: ID!, $since: GitTimestamp!, $until: GitTimestamp!, $after: String) {
@@ -209,8 +230,12 @@ def fetch(year, repos, author_emails):
             if not h["pageInfo"]["hasNextPage"]:
                 break
             after = h["pageInfo"]["endCursor"]
+        n = len(shas) - before
+        log(f"  {owner}/{name}: {n:,} commit{'' if n == 1 else 's'} (merges excluded)")
 
     cache = json.loads(CACHE.read_text()) if CACHE.exists() else {}
+    new = sum(url not in cache for url in shas)
+    log(f"Reading file lists of {len(shas):,} commits to count lines ({len(shas) - new:,} cached, {new:,} to fetch)...")
 
     def commit_files(url):  # paginated: GitHub returns at most 300 files per page
         if url not in cache:
@@ -221,7 +246,8 @@ def fetch(year, repos, author_emails):
 
     try:
         with ThreadPoolExecutor(8) as pool:
-            for files in pool.map(commit_files, shas):
+            for i, files in enumerate(pool.map(commit_files, shas), 1):
+                progress(i, len(shas), "commits")
                 for added, path in files:
                     cat = category(path)
                     if cat:
@@ -233,6 +259,8 @@ def fetch(year, repos, author_emails):
     # Commits per repo (for the top repo), and stars on repos owned by others (e.g. your orgs) you committed to.
     repo_commits = [{"repo": r["repository"]["nameWithOwner"], "commits": r["contributions"]["totalCount"],
                      "private": r["repository"]["isPrivate"], "stars": r["repository"]["stargazerCount"]} for r in by_repo]
+    if any(l["commits"] for l in local):
+        log("Looking up stars and visibility of your local clones' repos...")
     for l in local:
         if l["commits"]:
             owner, name = l["repo"].split("/")
@@ -488,6 +516,7 @@ def main():
     args = p.parse_args()
 
     if args.demo:
+        log("Rendering made-up demo data...")
         render(demo(args.year)).save(HERE / "example.png")
         print(f"-> {HERE / 'example.png'}")
         return
@@ -495,11 +524,14 @@ def main():
     if args.render_only:
         if not data_file.exists():
             raise SystemExit("No data.json yet: run without --render-only first.")
+        log(f"Loading saved data from {data_file.name} (no API calls)...")
         data = json.loads(data_file.read_text())
     else:
         data = fetch(args.year, args.repo, args.author)
         data_file.write_text(json.dumps(data, indent=2))
+        log(f"Saved raw data to {data_file.name}")
     out = HERE / f"wrapped-{data['year']}.png"
+    log(f"Rendering {out.name}...")
     try:
         render(data, args.private_top_repo).save(out)
     except OSError as e:  # e.g. the image is open in a viewer that locks it
