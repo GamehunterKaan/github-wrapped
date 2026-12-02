@@ -4,6 +4,10 @@ Your GitHub year as a shareable 1080×1920 image — generated locally, **includ
 
 Everything runs on your machine with your own `gh` login. Nothing is uploaded anywhere; the only network calls are to the GitHub API and your avatar.
 
+<img src="example.png" alt="Example card with made-up data" width="360">
+
+*Example with made-up data (`python wrapped.py --demo`).*
+
 ## What's on the card
 
 | Tile | Source |
@@ -14,6 +18,8 @@ Everything runs on your machine with your own `gh` login. Nothing is uploaded an
 | Languages | Your commits that year, each repo's commits split by its language byte share |
 | Commits | Commits GitHub attributes to you that year, plus your commits in `--repo` clones |
 | Lines of code / tests / docs / data / config | Lines added in your non-merge commits, sorted per file: source files (test files by path, e.g. `tests/`, `*_test.go`, `*.spec.ts`), docs (`.md`, `.txt`, …), data (`.json`, `.csv`, …) and config (`.yml`, `.toml`, `Dockerfile`, …). Lockfiles, vendored, minified and binary files don't count. GitHub repos: default branch; clones: all branches |
+| Top repo (header pill) | The repo you committed to most that year. Public repos only unless you pass `--private-top-repo` |
+| Peak hour | The hour of day you commit most. Clones use each commit's own timezone; GitHub commits are shown in your computer's timezone |
 | Power level | Contributions: 0 Warming Up · 250 Regular · 750 Grinder · 1,500 Machine · 3,000 Unstoppable |
 
 ## Setup
@@ -30,7 +36,17 @@ pip install -r requirements.txt
 ```sh
 python wrapped.py                 # current year -> wrapped-<year>.png + data.json
 python wrapped.py 2025            # a specific year
+python wrapped.py --render-only   # redraw from the saved data.json, no API calls
+python wrapped.py --demo          # made-up data -> example.png
 ```
+
+| Option | Effect |
+|---|---|
+| `--repo PATH` | Count a local clone (see below). Repeatable |
+| `--author EMAIL` | Commit email that is you, for `--repo` clones. Repeatable |
+| `--private-top-repo` | Allow a private repo's name in the top repo pill. Off by default, since the image is meant to be shared |
+| `--render-only` | Redraw from `data.json` without fetching |
+| `--demo` | Render made-up data to `example.png` |
 
 ### Private organization repos
 
@@ -50,8 +66,8 @@ Clones of repos GitHub already reports by name are skipped, so nothing is counte
 
 ## Notes
 
-- Line counts need one API request per commit (run 8 at a time), so a busy year takes a minute or two. GitHub's API lists at most 3,000 files per commit; files beyond that aren't counted.
-- `data.json` and `wrapped-*.png` contain your private stats and are git-ignored.
+- Line counts need one API request per commit (run 8 at a time), so the first run of a busy year takes a minute or two. Commit file lists are cached in `.cache/`, so later runs only fetch new commits. GitHub's API lists at most 3,000 files per commit; files beyond that aren't counted.
+- `data.json`, `wrapped-*.png` and `.cache/` contain your private stats and are git-ignored.
 - Fonts: uses Arial Black / Arial Bold / Consolas Bold when available, falling back to Menlo or DejaVu on macOS and Linux.
 - If your org enforces SSO, authorize the GitHub CLI for it (`gh auth refresh`) or its private repos may be missing entirely.
 

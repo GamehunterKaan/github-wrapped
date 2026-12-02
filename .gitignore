@@ -1,6 +1,7 @@
 # Generated output: contains your (possibly private) GitHub data
 data.json
 wrapped-*.png
+.cache/
 
 __pycache__/
 .venv/

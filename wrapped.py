@@ -1,29 +1,23 @@
-"""GitHub Wrapped, locally: pulls your year (public + private) through the `gh` CLI and renders wrapped.png.
+"""GitHub Wrapped, locally: pulls your year (public + private) through the `gh` CLI and renders wrapped-<year>.png.
 
-Usage: python wrapped.py [year] [--repo PATH ...] [--author EMAIL ...]
-  --repo    local clones of private repos GitHub only reports as anonymous ("restricted") contributions;
-            their commits are attributed to languages from the clone itself.
-  --author  commit emails that are you (default: each clone's git user.email).
+Usage: python wrapped.py [year] [--repo PATH ...] [--author EMAIL ...] [--private-top-repo] [--render-only] [--demo]
 Needs: `gh auth login` (repo scope) and Pillow.
 """
 import argparse
 import io
 import json
+import random
 import subprocess
+import sys
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
 HERE = Path(__file__).parent
-_args = argparse.ArgumentParser()
-_args.add_argument("year", nargs="?", type=int, default=date.today().year)
-_args.add_argument("--repo", action="append", default=[])
-_args.add_argument("--author", action="append", default=[])
-ARGS = _args.parse_args()
-YEAR = ARGS.year
+CACHE = HERE / ".cache" / "commit-files.json"  # commit file lists never change, so they're fetched once
 
 # Extension -> GitHub language name, for local clones (programming/markup only, like GitHub's language bar).
 EXT_LANG = {
@@ -69,15 +63,18 @@ def category(path):
     return None
 
 
-def scan_local(repo, authors):
-    """Your commits and lines added per category in `repo` this year, and the clone's language byte share at HEAD."""
-    log = git(repo, "log", "--all", "--no-merges", f"--since={YEAR}-01-01", f"--until={YEAR + 1}-01-01", "--format=%x00%ae", "--numstat")
-    commits, lines = 0, dict.fromkeys(CATEGORIES, 0)
+def scan_local(repo, authors, year):
+    """Your commits, their hours and lines added per category in `repo` that year, plus the clone's language byte share."""
+    log = git(repo, "log", "--all", "--no-merges", f"--since={year}-01-01", f"--until={year + 1}-01-01",
+              "--format=%x00%ae %aI", "--numstat")
+    commits, hours, lines = 0, [0] * 24, dict.fromkeys(CATEGORIES, 0)
     for entry in log.split("\0")[1:]:
-        email, *stats = entry.strip().splitlines()
+        header, *stats = entry.strip().splitlines()
+        email, when = header.split(" ", 1)
         if email.lower() not in authors:
             continue
         commits += 1
+        hours[datetime.fromisoformat(when).hour] += 1  # the author's own clock
         for stat in filter(None, stats):  # git puts a blank line between header and numstat
             added, _, path = stat.split("\t", 2)
             cat = category(path)
@@ -90,7 +87,26 @@ def scan_local(repo, authors):
         if lang and meta.split()[3] != "-" and not generated(path):
             sizes[lang] = sizes.get(lang, 0) + int(meta.split()[3])
     remote = git(repo, "remote", "get-url", "origin").strip().removesuffix(".git").split("github.com/")[-1]
-    return remote, commits, lines, sizes
+    return remote, commits, hours, lines, sizes
+
+
+def calendar_stats(days, year):
+    """Months, weekdays and longest streak from [(iso date, count), ...]."""
+    months, weekdays, streak, run = [0] * 12, [0] * 7, 0, 0
+    for day, count in days:
+        dt = date.fromisoformat(day)
+        months[dt.month - 1] += count
+        weekdays[dt.weekday()] += count
+        run = run + 1 if count else 0
+        streak = max(streak, run)
+    return {
+        "year": year,
+        "longestStreak": streak,
+        "months": months,
+        "bestMonth": months.index(max(months)),
+        "bestWeekday": weekdays.index(max(weekdays)),  # 0 = Monday
+        "days": [count for _, count in days],
+    }
 
 
 # ---------------------------------------------------------------- data
@@ -102,13 +118,13 @@ def gql(query, **variables):
             args += ["-F", f"{k}={v}"]
     res = json.loads(subprocess.run(args, capture_output=True, text=True, encoding="utf-8", check=True).stdout)
     if "errors" in res:
-        raise RuntimeError(res["errors"])
+        raise RuntimeError("; ".join(e.get("message", str(e)) for e in res["errors"]))
     return res["data"]
 
 
-def fetch():
-    start = f"{YEAR}-01-01T00:00:00Z"
-    end = min(datetime.now(timezone.utc), datetime(YEAR + 1, 1, 1, tzinfo=timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ")
+def fetch(year, repos, author_emails):
+    start = f"{year}-01-01T00:00:00Z"
+    end = min(datetime.now(timezone.utc), datetime(year + 1, 1, 1, tzinfo=timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ")
     v = gql(
         """query($from: DateTime!, $to: DateTime!) { viewer {
           id login avatarUrl
@@ -123,6 +139,7 @@ def fetch():
         **{"from": start, "to": end},
     )["viewer"]
     cc = v["contributionsCollection"]
+    by_repo = cc["commitContributionsByRepository"]
 
     stars, owned, owned_private, after = 0, 0, 0, None
     while True:
@@ -139,45 +156,38 @@ def fetch():
             break
         after = r["pageInfo"]["endCursor"]
 
-    days = [d for w in cc["contributionCalendar"]["weeks"] for d in w["contributionDays"] if d["date"].startswith(str(YEAR))]
-    months, weekdays, streak, run = [0] * 12, [0] * 7, 0, 0
-    for d in days:
-        dt = date.fromisoformat(d["date"])
-        months[dt.month - 1] += d["contributionCount"]
-        weekdays[dt.weekday()] += d["contributionCount"]
-        run = run + 1 if d["contributionCount"] else 0
-        streak = max(streak, run)
+    days = [(d["date"], d["contributionCount"]) for w in cc["contributionCalendar"]["weeks"]
+            for d in w["contributionDays"] if d["date"].startswith(str(year))]
 
     # Languages weighted by this year's commits: each repo's commits split by its language byte share.
     langs = {}
-    for r in cc["commitContributionsByRepository"]:
+    for r in by_repo:
         edges = r["repository"]["languages"]["edges"]
         total = sum(e["size"] for e in edges)
         for e in edges:
             langs[e["node"]["name"]] = langs.get(e["node"]["name"], 0) + r["contributions"]["totalCount"] * e["size"] / total
 
     # Local clones: only repos GitHub didn't already attribute (otherwise they'd be counted twice).
-    seen = {r["repository"]["nameWithOwner"].lower() for r in cc["commitContributionsByRepository"]}
-    local = []
-    for repo in ARGS.repo:
-        authors = {a.lower() for a in ARGS.author} or {git(repo, "config", "user.email").strip().lower()}
-        name, commits, lines, sizes = scan_local(repo, authors)
+    seen = {r["repository"]["nameWithOwner"].lower() for r in by_repo}
+    local, hours, lines = [], [0] * 24, dict.fromkeys(CATEGORIES, 0)
+    for repo in repos:
+        authors = {a.lower() for a in author_emails} or {git(repo, "config", "user.email").strip().lower()}
+        name, commits, repo_hours, repo_lines, sizes = scan_local(repo, authors, year)
         if name.lower() in seen:
             print(f"skip {repo}: GitHub already reports {name}")
             continue
         total = sum(sizes.values()) or 1
         for lang, size in sizes.items():
             langs[lang] = langs.get(lang, 0) + commits * size / total
-        local.append({"repo": name, "commits": commits, "lines": lines})
-
-    # Lines in repos GitHub reports: your non-merge commits on each default branch, split per file over REST
-    # (GraphQL only gives a commit's total). Fetched in parallel; one request per commit.
-    lines = dict.fromkeys(CATEGORIES, 0)
-    for l in local:
-        for cat, n in l["lines"].items():
+        hours = [a + b for a, b in zip(hours, repo_hours)]
+        for cat, n in repo_lines.items():
             lines[cat] += n
+        local.append({"repo": name, "commits": commits, "lines": repo_lines})
+
+    # Repos GitHub reports: your non-merge commits on each default branch. Hours come from GraphQL (UTC, shown in
+    # this machine's timezone); lines come from each commit's file list over REST, fetched in parallel and cached.
     shas = []
-    for r in cc["commitContributionsByRepository"]:
+    for r in by_repo:
         owner, name = r["repository"]["nameWithOwner"].split("/")
         after = None
         while True:
@@ -185,64 +195,97 @@ def fetch():
                 """query($o: String!, $n: String!, $id: ID!, $since: GitTimestamp!, $until: GitTimestamp!, $after: String) {
                   repository(owner: $o, name: $n) { defaultBranchRef { target { ... on Commit {
                     history(first: 100, after: $after, author: {id: $id}, since: $since, until: $until) {
-                      pageInfo { hasNextPage endCursor } nodes { oid parents { totalCount } } } } } } } }""",
+                      pageInfo { hasNextPage endCursor } nodes { oid authoredDate parents { totalCount } } } } } } } }""",
                 o=owner, n=name, id=v["id"], since=start, until=end, after=after,
             )["repository"]["defaultBranchRef"]
             if not ref:
                 break
             h = ref["target"]["history"]
-            # Merge commits are skipped: mostly other people's work.
-            shas += [f"repos/{owner}/{name}/commits/{c['oid']}" for c in h["nodes"] if c["parents"]["totalCount"] == 1]
+            for c in h["nodes"]:
+                if c["parents"]["totalCount"] > 1:
+                    continue  # merge commit: mostly other people's work
+                shas.append(f"repos/{owner}/{name}/commits/{c['oid']}")
+                hours[datetime.fromisoformat(c["authoredDate"].replace("Z", "+00:00")).astimezone().hour] += 1
             if not h["pageInfo"]["hasNextPage"]:
                 break
             after = h["pageInfo"]["endCursor"]
 
+    cache = json.loads(CACHE.read_text()) if CACHE.exists() else {}
+
     def commit_files(url):  # paginated: GitHub returns at most 300 files per page
-        out = subprocess.run(["gh", "api", "--paginate", url, "--jq", '.files[] | "\\(.additions)\\t\\(.filename)"'],
-                             capture_output=True, text=True, encoding="utf-8", check=True).stdout
-        return [line.split("\t", 1) for line in out.splitlines()]
+        if url not in cache:
+            out = subprocess.run(["gh", "api", "--paginate", url, "--jq", '.files[] | "\\(.additions)\\t\\(.filename)"'],
+                                 capture_output=True, text=True, encoding="utf-8", check=True).stdout
+            cache[url] = [line.split("\t", 1) for line in out.splitlines()]
+        return cache[url]
 
-    with ThreadPoolExecutor(8) as pool:
-        for files in pool.map(commit_files, shas):
-            for added, path in files:
-                cat = category(path)
-                if cat:
-                    lines[cat] += int(added)
+    try:
+        with ThreadPoolExecutor(8) as pool:
+            for files in pool.map(commit_files, shas):
+                for added, path in files:
+                    cat = category(path)
+                    if cat:
+                        lines[cat] += int(added)
+    finally:  # keep what was fetched, even if a request failed midway
+        CACHE.parent.mkdir(exist_ok=True)
+        CACHE.write_text(json.dumps(cache))
 
-    # Stars also include repos owned by others (e.g. your orgs) that you committed to this year.
-    committed = {r["repository"]["nameWithOwner"]: r["repository"]["stargazerCount"] for r in cc["commitContributionsByRepository"]}
+    # Commits per repo (for the top repo), and stars on repos owned by others (e.g. your orgs) you committed to.
+    repo_commits = [{"repo": r["repository"]["nameWithOwner"], "commits": r["contributions"]["totalCount"],
+                     "private": r["repository"]["isPrivate"], "stars": r["repository"]["stargazerCount"]} for r in by_repo]
     for l in local:
         if l["commits"]:
             owner, name = l["repo"].split("/")
-            committed[l["repo"]] = gql(
-                "query($o: String!, $n: String!) { repository(owner: $o, name: $n) { stargazerCount } }", o=owner, n=name
-            )["repository"]["stargazerCount"]
-    org_stars = {n: s for n, s in committed.items() if not n.lower().startswith(v["login"].lower() + "/")}
+            info = gql("query($o: String!, $n: String!) { repository(owner: $o, name: $n) { stargazerCount isPrivate } }",
+                       o=owner, n=name)["repository"]
+            repo_commits.append({"repo": l["repo"], "commits": l["commits"], "private": info["isPrivate"], "stars": info["stargazerCount"]})
+    mine = v["login"].lower() + "/"
+    org_stars = {r["repo"]: r["stars"] for r in repo_commits if not r["repo"].lower().startswith(mine)}
     stars += sum(org_stars.values())
     lang_total = sum(langs.values()) or 1
     languages = [(n, round(100 * c / lang_total)) for n, c in sorted(langs.items(), key=lambda x: -x[1])[:5]]
 
     return {
-        "year": YEAR,
+        **calendar_stats(days, year),
         "login": v["login"],
         "avatarUrl": v["avatarUrl"],
         "contributions": cc["contributionCalendar"]["totalContributions"],
         "commits": cc["totalCommitContributions"],
-        "privateCommits": sum(r["contributions"]["totalCount"] for r in cc["commitContributionsByRepository"] if r["repository"]["isPrivate"]),
         "restricted": cc["restrictedContributionsCount"],
         "localRepos": local,  # these commits are already inside "restricted"; not in the calendar twice
         "commitsAuthored": cc["totalCommitContributions"] + sum(l["commits"] for l in local),
         "lines": lines,  # lines added per category
+        "hours": hours,  # non-merge commits per hour of day
+        "repoCommits": sorted(repo_commits, key=lambda r: -r["commits"]),
         "stars": stars,
         "orgStars": org_stars,  # included in "stars"
         "reposOwned": owned,
         "privateReposOwned": owned_private,
-        "longestStreak": streak,
-        "months": months,
-        "bestMonth": months.index(max(months)),
-        "bestWeekday": weekdays.index(max(weekdays)),  # 0 = Monday
         "languages": languages,
-        "days": [d["contributionCount"] for d in days],
+    }
+
+
+def demo(year):
+    """Made-up data for the README example image."""
+    rng = random.Random(7)
+    first = date(year, 1, 1)
+    days = []
+    for i in range((date(year + 1, 1, 1) - first).days):
+        dt = first + timedelta(days=i)
+        busy = 0.35 + 0.5 * (dt.month / 12) + (0.15 if dt.weekday() < 5 else -0.25)
+        days.append((dt.isoformat(), rng.randint(1, 18) if rng.random() < busy else 0))
+    return {
+        **calendar_stats(days, year),
+        "login": "your-username",
+        "avatarUrl": None,
+        "contributions": sum(c for _, c in days),
+        "commitsAuthored": 1284,
+        "lines": {"code": 148_230, "tests": 41_907, "docs": 18_455, "data": 9_812, "config": 2_364},
+        "hours": [3, 1, 0, 0, 0, 0, 1, 4, 12, 30, 41, 38, 22, 35, 44, 47, 40, 31, 20, 18, 26, 33, 21, 9],
+        "repoCommits": [{"repo": "your-username/side-project", "commits": 512, "private": False, "stars": 240}],
+        "stars": 1337,
+        "reposOwned": 24,
+        "languages": [("TypeScript", 46), ("Python", 27), ("Go", 14), ("Rust", 8), ("Shell", 5)],
     }
 
 
@@ -288,34 +331,50 @@ def spaced(draw, xy, text, f, fill, spacing=6):
         x += draw.textlength(ch, font=f) + spacing
 
 
-def avatar(url, size):
-    try:
-        img = Image.open(io.BytesIO(urllib.request.urlopen(f"{url}&s={size}", timeout=10).read())).convert("RGB")
-    except OSError:
-        img = Image.new("RGB", (size, size), "#333")
+def avatar(url, login, size):
+    img = None
+    if url:
+        try:
+            img = Image.open(io.BytesIO(urllib.request.urlopen(f"{url}&s={size}", timeout=10).read())).convert("RGB")
+        except OSError:
+            pass
+    if img is None:  # no avatar (demo, offline): initial on a plain tile
+        img = Image.new("RGB", (size, size), "#2a2a2a")
+        ImageDraw.Draw(img).text((size / 2, size / 2), login[:1].upper(), font=font(DISPLAY, 140), fill=PAPER, anchor="mm")
     img = img.resize((size, size))
     mask = Image.new("L", (size, size), 0)
     ImageDraw.Draw(mask).rounded_rectangle((0, 0, size, size), 44, fill=255)
     return img, mask
 
 
-def render(d):
+def top_repo(d, include_private):
+    for r in d.get("repoCommits", []):
+        if include_private or not r["private"]:
+            owner, name = r["repo"].split("/")
+            return name if owner.lower() == d["login"].lower() else r["repo"]
+    return None
+
+
+def render(d, include_private=False):
     im = Image.new("RGB", (W, H), BG)
     dr = ImageDraw.Draw(im)
     label = font(MONO, 30)
+    small = font(MONO, 22)
 
-    # Header
-    img, mask = avatar(d["avatarUrl"], 263)
+    # Header: the pill shows your top repo (by commits), or your repo count if there's none to show
+    img, mask = avatar(d["avatarUrl"], d["login"], 263)
     im.paste(img, (45, 45), mask)
     dr.text((345, 180), f"My {d['year']}", font=font(DISPLAY, 104), fill=PAPER, anchor="ls")
     handle = f"@{d['login']}"
     hf = fit(dr, handle, MONO, 40, 380)
     dr.text((345, 213), handle, font=hf, fill=PAPER)
-    pill = f"{d['reposOwned']} repos"
+    top = top_repo(d, include_private)
+    pill = f"top: {top}" if top else f"{d['reposOwned']} repos"
     px = 345 + dr.textlength(handle, font=hf) + 28
-    pw = dr.textlength(pill, font=label) + 52
+    pf = fit(dr, pill, MONO, 30, 1038 - px - 52)
+    pw = dr.textlength(pill, font=pf) + 52
     dr.rounded_rectangle((px, 203, px + pw, 263), 30, fill=PAPER)
-    dr.text((px + 26, 216), pill, font=label, fill=INK)
+    dr.text((px + 26, 233), pill, font=pf, fill=INK, anchor="lm")
 
     # Contributions tile with monthly bars
     dr.rounded_rectangle((45, 335, 602, 740), 44, fill=LIME)
@@ -353,8 +412,8 @@ def render(d):
     spaced(dr, (50, 1068), "LANGUAGES", label, PAPER)
     langs = d["languages"]
     if langs:
-        top = langs[0][0]
-        dr.text((1030, 1098), top, font=fit(dr, top, DISPLAY, 48, 600), fill=PAPER, anchor="rs")
+        top_lang = langs[0][0]
+        dr.text((1030, 1098), top_lang, font=fit(dr, top_lang, DISPLAY, 48, 600), fill=PAPER, anchor="rs")
         bar = Image.new("RGB", (980, 40), BG)
         bd, x, total = ImageDraw.Draw(bar), 0, sum(p for _, p in langs) or 1
         for i, (_, p) in enumerate(langs):
@@ -375,7 +434,6 @@ def render(d):
             x += w + 30
 
     # Activity grid: 2 rows x 3 cells
-    small = font(MONO, 22)
     ln = d["lines"]
     stats = [
         ("COMMITS", d["commitsAuthored"]), ("LINES OF CODE", ln["code"]), ("LINES OF TESTS", ln["tests"]),
@@ -388,11 +446,13 @@ def render(d):
         spaced(dr, (x0 + 22, y0 + 14), title, small, "#bdbab3", 3)
         dr.text((x0 + 22, y0 + 76), compact(n), font=fit(dr, compact(n), DISPLAY, 38, cw - 44), fill=PAPER, anchor="ls")
 
-    # Power level
+    # Peak hour + power level
     tier = [name for floor, name in TIERS if d["contributions"] >= floor][-1]
-    dr.rounded_rectangle((45, 1512, 1038, 1612), 40, outline=PAPER, width=4)
-    spaced(dr, (84, 1546), "POWER LEVEL", label, PAPER)
-    dr.text((998, 1582), tier, font=fit(dr, tier, DISPLAY, 50, 560), fill=PAPER, anchor="rs")
+    hour = f"{d['hours'].index(max(d['hours'])):02d}:00" if any(d["hours"]) else "-"
+    for (x0, x1), title, value in [((45, 400), "PEAK HOUR", hour), ((420, 1038), "POWER LEVEL", tier)]:
+        dr.rounded_rectangle((x0, 1512, x1, 1612), 36, outline=PAPER, width=4)
+        spaced(dr, (x0 + 30, 1530), title, small, "#bdbab3", 3)
+        dr.text((x0 + 30, 1594), value, font=fit(dr, value, DISPLAY, 44, x1 - x0 - 60), fill=PAPER, anchor="ls")
 
     # Heatmap: one column per week, one row per weekday (Sunday on top, like GitHub)
     first = date(d["year"], 1, 1)
@@ -414,16 +474,55 @@ def render(d):
     return im
 
 
-if __name__ == "__main__":
-    data = fetch()
-    (HERE / "data.json").write_text(json.dumps(data, indent=2))
-    out = HERE / f"wrapped-{YEAR}.png"
-    render(data).save(out)
-    print(f"@{data['login']} {YEAR}: {data['contributions']:,} contributions "
-          f"({data['commits']:,} commits, {data['restricted']:,} private/restricted)")
-    print(f"commits authored {data['commitsAuthored']:,}, lines added "
-          f"{', '.join(f'{k} {n:,}' for k, n in data['lines'].items())}")
-    print(f"owned repos {data['reposOwned']} ({data['privateReposOwned']} private), stars {data['stars']:,}, "
-          f"local {', '.join(r['repo'] + ' ' + str(r['commits']) for r in data['localRepos']) or 'none'}\n"
-          f"streak {data['longestStreak']}, languages {', '.join(f'{n} {p}%' for n, p in data['languages'])}")
+def main():
+    p = argparse.ArgumentParser(description="Render your GitHub year (public + private) as an image.")
+    p.add_argument("year", nargs="?", type=int, default=date.today().year)
+    p.add_argument("--repo", action="append", default=[], metavar="PATH",
+                   help="local clone of a private repo GitHub only counts anonymously; repeatable")
+    p.add_argument("--author", action="append", default=[], metavar="EMAIL",
+                   help="commit email that is you, for --repo clones (default: each clone's git user.email); repeatable")
+    p.add_argument("--private-top-repo", action="store_true",
+                   help="allow a private repo's name as the top repo (default: public repos only)")
+    p.add_argument("--render-only", action="store_true", help="redraw from the saved data.json without fetching")
+    p.add_argument("--demo", action="store_true", help="render made-up data to example.png")
+    args = p.parse_args()
+
+    if args.demo:
+        render(demo(args.year)).save(HERE / "example.png")
+        print(f"-> {HERE / 'example.png'}")
+        return
+    data_file = HERE / "data.json"
+    if args.render_only:
+        if not data_file.exists():
+            raise SystemExit("No data.json yet: run without --render-only first.")
+        data = json.loads(data_file.read_text())
+    else:
+        data = fetch(args.year, args.repo, args.author)
+        data_file.write_text(json.dumps(data, indent=2))
+    out = HERE / f"wrapped-{data['year']}.png"
+    try:
+        render(data, args.private_top_repo).save(out)
+    except OSError as e:  # e.g. the image is open in a viewer that locks it
+        raise SystemExit(f"error: couldn't write {out.name} ({e.strerror}). Close anything that has it open, "
+                         "then run again with --render-only (the data is saved).")
+    print(f"@{data['login']} {data['year']}: {data['contributions']:,} contributions, {data['commitsAuthored']:,} commits, "
+          f"streak {data['longestStreak']}, stars {data['stars']:,}")
+    print("lines added: " + ", ".join(f"{k} {n:,}" for k, n in data["lines"].items()))
+    print(f"top repo: {top_repo(data, args.private_top_repo) or '-'}, languages: "
+          + ", ".join(f"{n} {pct}%" for n, pct in data["languages"]))
     print(f"-> {out}")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except FileNotFoundError as e:
+        sys.exit(f"error: couldn't run `{e.filename}`. Is it installed and on your PATH?")
+    except subprocess.CalledProcessError as e:
+        detail = (e.stderr or "").strip().splitlines()
+        hint = " (try `gh auth login`)" if e.cmd[0] == "gh" and "auth" in (e.stderr or "") else ""
+        sys.exit(f"error: `{' '.join(e.cmd[:4])}` failed: {detail[-1] if detail else f'exit code {e.returncode}'}{hint}")
+    except RuntimeError as e:
+        sys.exit(f"error: GitHub API: {e}")
+    except KeyboardInterrupt:
+        sys.exit(130)
