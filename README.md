@@ -8,6 +8,14 @@ Everything runs on your machine with your own `gh` login. Nothing is uploaded an
 
 *Example with made-up data (`python wrapped.py --demo`).*
 
+### Themes
+
+Pick one with `--theme NAME`:
+
+| `light` | `mono` | `ocean` | `sunset` |
+|---|---|---|---|
+| <img src="example-light.png" alt="Example card in the light theme" width="200"> | <img src="example-mono.png" alt="Example card in the mono theme" width="200"> | <img src="example-ocean.png" alt="Example card in the ocean theme" width="200"> | <img src="example-sunset.png" alt="Example card in the sunset theme" width="200"> |
+
 ## What's on the card
 
 | Tile | Source |
@@ -48,7 +56,7 @@ python wrapped.py --demo          # made-up data -> example.png
 | `--square` | 1:1 image (1080×1080, saved as `wrapped-<year>-square.png`) instead of 9:16. Same stats, without the streak squares |
 | `--theme NAME` | Color theme: `neon` (default), `light`, `mono`, `ocean`, `sunset`. Other themes add their name to the file name, e.g. `wrapped-<year>-ocean.png` |
 | `--render-only` | Redraw from `data.json` without fetching |
-| `--demo` | Render made-up data to `example.png` |
+| `--demo` | Render made-up data to `example.png` (`example-<theme>.png` with `--theme`) |
 
 ### Private organization repos
 
