@@ -319,7 +319,6 @@ def demo(year):
 
 # ---------------------------------------------------------------- render
 
-W, H = 1080, 1920
 BG, INK, PAPER = "#0b0b0b", "#0b0b0b", "#f4f1ea"
 LIME, PINK, LAVENDER, ORANGE, BLUE = "#d4ff3a", "#ff4fb4", "#c8b6ff", "#ff6b1f", "#3340ff"
 PALETTE = [LIME, PINK, LAVENDER, ORANGE, BLUE]
@@ -383,122 +382,178 @@ def top_repo(d, include_private):
     return None
 
 
-def render(d, include_private=False):
-    im = Image.new("RGB", (W, H), BG)
+# Layouts: canvas size, text scale `s`, and each section's box (x0, y0, x1, y1). Sections place their content
+# inside their box, so a layout is just a set of boxes.
+LAYOUTS = {
+    "story": {  # 9:16
+        "size": (1080, 1920), "s": 1.0, "streak_squares": True, "grid_cols": 3,
+        "header": (45, 45, 1038, 308),
+        "contrib": (45, 335, 602, 740), "streak": (628, 335, 1038, 740),
+        "month": (45, 762, 388, 1030), "day": (414, 762, 713, 1030), "stars": (739, 762, 1038, 1030),
+        "langs": (45, 1068, 1038, 1270), "grid": (45, 1290, 1038, 1490),
+        "peak": (45, 1512, 400, 1612), "power": (420, 1512, 1038, 1612),
+        "heatmap": (45, 1645, 1038), "footer": (45, 1830, 1038),
+    },
+    "square": {  # 1:1, two columns; the streak tile is too short for its squares
+        "size": (1080, 1080), "s": 0.75, "streak_squares": False, "grid_cols": 2,
+        "header": (40, 40, 1040, 190),
+        "contrib": (40, 215, 530, 465), "streak": (40, 485, 275, 665), "day": (295, 485, 530, 665),
+        "month": (40, 685, 300, 865), "stars": (320, 685, 530, 865),
+        "langs": (550, 215, 1040, 415), "grid": (550, 430, 1040, 740),
+        "peak": (550, 760, 780, 865), "power": (800, 760, 1040, 865),
+        "heatmap": (40, 885, 1040), "footer": (40, 1030, 1040),
+    },
+}
+CAP = 0.75  # cap height of the display font, as a share of its size: used to fit big numbers vertically
+
+
+def render(d, include_private=False, layout="story"):
+    L = LAYOUTS[layout]
+    s = L["s"]
+    im = Image.new("RGB", L["size"], BG)
     dr = ImageDraw.Draw(im)
-    label = font(MONO, 30)
-    small = font(MONO, 22)
+    label, small = font(MONO, round(30 * s)), font(MONO, round(22 * s))
+    pad = 37 * s
+
+    def tile_label(x, y, text, fill):
+        spaced(dr, (x, y), text, label, fill, 6 * s)
+
+    def big(text, x, baseline, size, max_w, top, fill):
+        """Display text on `baseline`, as large as `size` but never wider than max_w or taller than down to `top`."""
+        size = min(size, (baseline - top) / CAP)
+        dr.text((x, baseline), text, font=fit(dr, text, DISPLAY, round(size), max_w), fill=fill, anchor="ls")
 
     # Header: the pill shows your top repo (by commits), or your repo count if there's none to show
-    img, mask = avatar(d["avatarUrl"], d["login"], 263)
-    im.paste(img, (45, 45), mask)
-    dr.text((345, 180), f"My {d['year']}", font=font(DISPLAY, 104), fill=PAPER, anchor="ls")
+    x0, y0, x1, y1 = L["header"]
+    av = y1 - y0
+    img, mask = avatar(d["avatarUrl"], d["login"], av)
+    im.paste(img, (x0, y0), mask)
+    tx = x0 + av + pad
+    dr.text((tx, y0 + 0.513 * av), f"My {d['year']}", font=font(DISPLAY, round(0.395 * av)), fill=PAPER, anchor="ls")
     handle = f"@{d['login']}"
-    hf = fit(dr, handle, MONO, 40, 380)
-    dr.text((345, 213), handle, font=hf, fill=PAPER)
+    hf = fit(dr, handle, MONO, round(0.152 * av), (x1 - tx) * 0.45)
+    dr.text((tx, y0 + 0.639 * av), handle, font=hf, fill=PAPER)
     top = top_repo(d, include_private)
     pill = f"top: {top}" if top else f"{d['reposOwned']} repos"
-    px = 345 + dr.textlength(handle, font=hf) + 28
-    pf = fit(dr, pill, MONO, 30, 1038 - px - 52)
-    pw = dr.textlength(pill, font=pf) + 52
-    dr.rounded_rectangle((px, 203, px + pw, 263), 30, fill=PAPER)
-    dr.text((px + 26, 233), pill, font=pf, fill=INK, anchor="lm")
+    px = tx + dr.textlength(handle, font=hf) + 28 * s
+    pf = fit(dr, pill, MONO, round(0.114 * av), x1 - px - 52 * s)
+    py0, py1 = y0 + 0.601 * av, y0 + 0.829 * av
+    dr.rounded_rectangle((px, py0, px + dr.textlength(pill, font=pf) + 52 * s, py1), (py1 - py0) / 2, fill=PAPER)
+    dr.text((px + 26 * s, (py0 + py1) / 2), pill, font=pf, fill=INK, anchor="lm")
 
     # Contributions tile with monthly bars
-    dr.rounded_rectangle((45, 335, 602, 740), 44, fill=LIME)
-    spaced(dr, (82, 372), "CONTRIBUTIONS", label, INK)
-    dr.text((82, 580), f"{d['contributions']:,}", font=fit(dr, f"{d['contributions']:,}", DISPLAY, 150, 480), fill=INK, anchor="ls")
+    x0, y0, x1, y1 = L["contrib"]
+    dr.rounded_rectangle((x0, y0, x1, y1), 44 * s, fill=LIME)
+    tile_label(x0 + pad, y0 + pad, "CONTRIBUTIONS", INK)
+    bar_base, bar_h = y1 - 34 * s, 80 * s
+    big(f"{d['contributions']:,}", x0 + pad, bar_base - bar_h - 46 * s, 150 * s, x1 - x0 - 2 * pad, y0 + pad + 52 * s, INK)
     peak = max(d["months"]) or 1
+    step = (x1 - x0 - 2 * pad) / 12
     for i, m in enumerate(d["months"]):
-        x0 = 82 + i * 41
-        h = max(8, round(80 * m / peak))
-        dr.rounded_rectangle((x0, 706 - h, x0 + 32, 706), 6, fill=INK if i == d["bestMonth"] else "#8fae1f")
+        bx = x0 + pad + i * step
+        h = max(8 * s, bar_h * m / peak)
+        dr.rounded_rectangle((bx, bar_base - h, bx + step * 0.78, bar_base), 6 * s, fill=INK if i == d["bestMonth"] else "#8fae1f")
 
     # Streak tile
-    dr.rounded_rectangle((628, 335, 1038, 740), 44, fill=PINK)
-    spaced(dr, (667, 372), "STREAK", label, INK)
-    dr.text((667, 545), str(d["longestStreak"]), font=fit(dr, str(d["longestStreak"]), DISPLAY, 160, 340), fill=INK, anchor="ls")
-    dr.text((667, 565), "days in a row", font=font(BOLD, 42), fill=INK)
-    for i in range(7):
-        dr.rounded_rectangle((667 + i * 41, 672, 701 + i * 41, 706), 8, fill=INK)
+    x0, y0, x1, y1 = L["streak"]
+    dr.rounded_rectangle((x0, y0, x1, y1), 44 * s, fill=PINK)
+    tile_label(x0 + pad, y0 + pad, "STREAK", INK)
+    caption_base = y1 - 34 * s
+    if L["streak_squares"]:
+        sq = 34 * s
+        for i in range(7):
+            dr.rounded_rectangle((x0 + pad + i * 41 * s, y1 - 34 * s - sq, x0 + pad + i * 41 * s + sq, y1 - 34 * s), 8 * s, fill=INK)
+        caption_base = y1 - 34 * s - sq - 66 * s
+    dr.text((x0 + pad, caption_base), "days in a row", font=fit(dr, "days in a row", BOLD, round(42 * s), x1 - x0 - 2 * pad), fill=INK, anchor="ls")
+    big(str(d["longestStreak"]), x0 + pad, caption_base - 58 * s, 160 * s, x1 - x0 - 2 * pad, y0 + pad + 52 * s, INK)
 
     # Best month / best day / stars
-    for box, color, title, value, fg in [
-        ((45, 762, 388, 1030), LAVENDER, "BEST MONTH", MONTHS[d["bestMonth"]], INK),
-        ((414, 762, 713, 1030), ORANGE, "BEST DAY", WEEKDAYS[d["bestWeekday"]], INK),
-        ((739, 762, 1038, 1030), BLUE, "STARS", f"{d['stars']:,}", PAPER),
+    for key, color, title, value, fg, size in [
+        ("month", LAVENDER, "BEST MONTH", MONTHS[d["bestMonth"]], INK, 64),
+        ("day", ORANGE, "BEST DAY", WEEKDAYS[d["bestWeekday"]], INK, 100),
+        ("stars", BLUE, "STARS", f"{d['stars']:,}", PAPER, 64),
     ]:
-        x0, y0, x1, y1 = box
-        dr.rounded_rectangle(box, 44, fill=color)
-        spaced(dr, (x0 + 37, y0 + 36), title, label, fg)
-        f = fit(dr, value, DISPLAY, 100 if title == "BEST DAY" else 64, x1 - x0 - 74)
-        dr.text((x0 + 37, y1 - 42), value, font=f, fill=fg, anchor="ls")
-    cx, cy = 975, 822  # four-point star
-    dr.polygon([(cx, cy - 38), (cx + 8, cy - 8), (cx + 38, cy), (cx + 8, cy + 8), (cx, cy + 38), (cx - 8, cy + 8), (cx - 38, cy), (cx - 8, cy - 8)], fill=PAPER)
+        x0, y0, x1, y1 = L[key]
+        dr.rounded_rectangle((x0, y0, x1, y1), 44 * s, fill=color)
+        tile_label(x0 + pad, y0 + 36 * s, title, fg)
+        big(value, x0 + pad, y1 - 42 * s, size * s, x1 - x0 - 2 * pad, y0 + 36 * s + 40 * s, fg)
+    x0, y0, x1, y1 = L["stars"]
+    cx, cy, r, k = x1 - 63 * s, y0 + 60 * s, 38 * s, 8 * s  # four-point star
+    dr.polygon([(cx, cy - r), (cx + k, cy - k), (cx + r, cy), (cx + k, cy + k), (cx, cy + r), (cx - k, cy + k), (cx - r, cy), (cx - k, cy - k)], fill=PAPER)
 
     # Languages
-    spaced(dr, (50, 1068), "LANGUAGES", label, PAPER)
+    x0, y0, x1, y1 = L["langs"]
+    tile_label(x0 + 5, y0, "LANGUAGES", PAPER)
     langs = d["languages"]
     if langs:
         top_lang = langs[0][0]
-        dr.text((1030, 1098), top_lang, font=fit(dr, top_lang, DISPLAY, 48, 600), fill=PAPER, anchor="rs")
-        bar = Image.new("RGB", (980, 40), BG)
+        dr.text((x1 - 8, y0 + 30 * s), top_lang, font=fit(dr, top_lang, DISPLAY, round(48 * s), (x1 - x0) * 0.55), fill=PAPER, anchor="rs")
+        bw, bh = round(x1 - x0 - 13), round(40 * s)
+        bar = Image.new("RGB", (bw, bh), BG)
         bd, x, total = ImageDraw.Draw(bar), 0, sum(p for _, p in langs) or 1
         for i, (_, p) in enumerate(langs):
-            w = round(980 * p / total) if i < len(langs) - 1 else 980 - x
-            bd.rectangle((x, 0, x + w, 40), fill=PALETTE[i])
+            w = round(bw * p / total) if i < len(langs) - 1 else bw - x
+            bd.rectangle((x, 0, x + w, bh), fill=PALETTE[i])
             x += w
         m = Image.new("L", bar.size, 0)
-        ImageDraw.Draw(m).rounded_rectangle((0, 0, 980, 40), 14, fill=255)
-        im.paste(bar, (50, 1118), m)
-        lf, x, y = font(MONO, 30), 50, 1182
+        ImageDraw.Draw(m).rounded_rectangle((0, 0, bw, bh), 14 * s, fill=255)
+        im.paste(bar, (x0 + 5, round(y0 + 50 * s)), m)
+        lf, x, y = font(MONO, round(30 * s)), x0 + 5, y0 + 114 * s
         for i, (name, p) in enumerate(langs):
             text = f"{name} {p}%"
-            w = 40 + dr.textlength(text, font=lf)
-            if x + w > 1030:
-                x, y = 50, y + 50
-            dr.rounded_rectangle((x, y + 2, x + 26, y + 28), 5, fill=PALETTE[i])
-            dr.text((x + 38, y), text, font=lf, fill=PAPER)
-            x += w + 30
+            w = 40 * s + dr.textlength(text, font=lf)
+            if x + w > x1 - 8:
+                x, y = x0 + 5, y + 50 * s
+            dr.rounded_rectangle((x, y + 2 * s, x + 26 * s, y + 28 * s), 5 * s, fill=PALETTE[i])
+            dr.text((x + 38 * s, y), text, font=lf, fill=PAPER)
+            x += w + 30 * s
 
-    # Activity grid: 2 rows x 3 cells
+    # Activity grid
+    x0, y0, x1, y1 = L["grid"]
     ln = d["lines"]
     stats = [
         ("COMMITS", d["commitsAuthored"]), ("LINES OF CODE", ln["code"]), ("LINES OF TESTS", ln["tests"]),
         ("LINES OF DOCS", ln["docs"]), ("LINES OF DATA", ln["data"]), ("LINES OF CONFIG", ln["config"]),
     ]
-    cw = (993 - 2 * 14) / 3
+    cols, gap = L["grid_cols"], 14 * s
+    rows = -(-len(stats) // cols)
+    cw, ch = (x1 - x0 - (cols - 1) * gap) / cols, (y1 - y0 - (rows - 1) * gap) / rows
     for i, (title, n) in enumerate(stats):
-        x0, y0 = 45 + (i % 3) * (cw + 14), 1290 + (i // 3) * 102
-        dr.rounded_rectangle((x0, y0, x0 + cw, y0 + 88), 24, fill="#1c1c1c")
-        spaced(dr, (x0 + 22, y0 + 14), title, small, "#bdbab3", 3)
-        dr.text((x0 + 22, y0 + 76), compact(n), font=fit(dr, compact(n), DISPLAY, 38, cw - 44), fill=PAPER, anchor="ls")
+        cx0, cy0 = x0 + (i % cols) * (cw + gap), y0 + (i // cols) * (ch + gap)
+        dr.rounded_rectangle((cx0, cy0, cx0 + cw, cy0 + ch), 24 * s, fill="#1c1c1c")
+        spaced(dr, (cx0 + 22 * s, cy0 + 14 * s), title, small, "#bdbab3", 3 * s)
+        big(compact(n), cx0 + 22 * s, cy0 + ch - 12 * s, 38 * s, cw - 44 * s, cy0 + 14 * s + 30 * s, PAPER)
 
     # Peak hour + power level
     tier = [name for floor, name in TIERS if d["contributions"] >= floor][-1]
     hour = f"{d['hours'].index(max(d['hours'])):02d}:00" if any(d["hours"]) else "-"
-    for (x0, x1), title, value in [((45, 400), "PEAK HOUR", hour), ((420, 1038), "POWER LEVEL", tier)]:
-        dr.rounded_rectangle((x0, 1512, x1, 1612), 36, outline=PAPER, width=4)
-        spaced(dr, (x0 + 30, 1530), title, small, "#bdbab3", 3)
-        dr.text((x0 + 30, 1594), value, font=fit(dr, value, DISPLAY, 44, x1 - x0 - 60), fill=PAPER, anchor="ls")
+    for key, title, value in [("peak", "PEAK HOUR", hour), ("power", "POWER LEVEL", tier)]:
+        x0, y0, x1, y1 = L[key]
+        dr.rounded_rectangle((x0, y0, x1, y1), 36 * s, outline=PAPER, width=round(4 * s))
+        spaced(dr, (x0 + 30 * s, y0 + 18 * s), title, small, "#bdbab3", 3 * s)
+        big(value, x0 + 30 * s, y1 - 18 * s, 44 * s, x1 - x0 - 60 * s, y0 + 18 * s + 30 * s, PAPER)
 
     # Heatmap: one column per week, one row per weekday (Sunday on top, like GitHub)
-    first = date(d["year"], 1, 1)
-    offset = (first.weekday() + 1) % 7
+    x0, y0, x1 = L["heatmap"]
+    offset = (date(d["year"], 1, 1).weekday() + 1) % 7
     nonzero = sorted(c for c in d["days"] if c) or [1]
     q = [nonzero[len(nonzero) * k // 4] for k in (1, 2, 3)]
     greens = ["#16221a", "#0e4429", "#006d32", "#26a641", "#39d353"]
-    cell, gap = 15, 3.75
+    step = (x1 - x0) / 53
+    cell = step * 0.8
     for i, c in enumerate(d["days"]):
         col, row = (i + offset) // 7, (i + offset) % 7
         lvl = 0 if c == 0 else 1 + sum(c >= t for t in q)
-        x0, y0 = 45 + col * (cell + gap), 1645 + row * (cell + gap)
-        dr.rounded_rectangle((x0, y0, x0 + cell, y0 + cell), 3, fill=greens[lvl])
+        cx0, cy0 = x0 + col * step, y0 + row * step
+        dr.rounded_rectangle((cx0, cy0, cx0 + cell, cy0 + cell), 3 * s, fill=greens[lvl])
 
     # Footer
-    dr.rounded_rectangle((45, 1835, 78, 1868), 8, fill=PAPER)
-    dr.text((100, 1830), "github wrapped", font=font(MONO, 38), fill=PAPER)
-    spaced(dr, (1035 - 270, 1838), f"WRAPPED {d['year']}", label, "#bdbab3", 4)
+    x0, y, x1 = L["footer"]
+    dr.rounded_rectangle((x0, y + 5 * s, x0 + 33 * s, y + 38 * s), 8 * s, fill=PAPER)
+    dr.text((x0 + 55 * s, y), "github wrapped", font=font(MONO, round(38 * s)), fill=PAPER)
+    right = f"WRAPPED {d['year']}"
+    rw = sum(dr.textlength(ch, font=label) + 4 * s for ch in right) - 4 * s
+    spaced(dr, (x1 - rw, y + 8 * s), right, label, "#bdbab3", 4 * s)
     return im
 
 
@@ -512,13 +567,16 @@ def main():
     p.add_argument("--private-top-repo", action="store_true",
                    help="allow a private repo's name as the top repo (default: public repos only)")
     p.add_argument("--render-only", action="store_true", help="redraw from the saved data.json without fetching")
+    p.add_argument("--square", action="store_true", help="1:1 image (1080x1080) instead of 9:16 (1080x1920)")
     p.add_argument("--demo", action="store_true", help="render made-up data to example.png")
     args = p.parse_args()
+    layout, suffix = ("square", "-square") if args.square else ("story", "")
 
     if args.demo:
+        out = HERE / f"example{suffix}.png"
         log("Rendering made-up demo data...")
-        render(demo(args.year)).save(HERE / "example.png")
-        print(f"-> {HERE / 'example.png'}")
+        render(demo(args.year), layout=layout).save(out)
+        print(f"-> {out}")
         return
     data_file = HERE / "data.json"
     if args.render_only:
@@ -530,10 +588,10 @@ def main():
         data = fetch(args.year, args.repo, args.author)
         data_file.write_text(json.dumps(data, indent=2))
         log(f"Saved raw data to {data_file.name}")
-    out = HERE / f"wrapped-{data['year']}.png"
+    out = HERE / f"wrapped-{data['year']}{suffix}.png"
     log(f"Rendering {out.name}...")
     try:
-        render(data, args.private_top_repo).save(out)
+        render(data, args.private_top_repo, layout).save(out)
     except OSError as e:  # e.g. the image is open in a viewer that locks it
         raise SystemExit(f"error: couldn't write {out.name} ({e.strerror}). Close anything that has it open, "
                          "then run again with --render-only (the data is saved).")

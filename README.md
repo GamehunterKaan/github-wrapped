@@ -45,6 +45,7 @@ python wrapped.py --demo          # made-up data -> example.png
 | `--repo PATH` | Count a local clone (see below). Repeatable |
 | `--author EMAIL` | Commit email that is you, for `--repo` clones. Repeatable |
 | `--private-top-repo` | Allow a private repo's name in the top repo pill. Off by default, since the image is meant to be shared |
+| `--square` | 1:1 image (1080×1080, saved as `wrapped-<year>-square.png`) instead of 9:16. Same stats, without the streak squares |
 | `--render-only` | Redraw from `data.json` without fetching |
 | `--demo` | Render made-up data to `example.png` |
 
