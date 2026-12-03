@@ -319,9 +319,38 @@ def demo(year):
 
 # ---------------------------------------------------------------- render
 
-BG, INK, PAPER = "#0b0b0b", "#0b0b0b", "#f4f1ea"
-LIME, PINK, LAVENDER, ORANGE, BLUE = "#d4ff3a", "#ff4fb4", "#c8b6ff", "#ff6b1f", "#3340ff"
-PALETTE = [LIME, PINK, LAVENDER, ORANGE, BLUE]
+# Themes: background, text, muted text, stat-cell fill, five accents (contributions, streak, best month, best day,
+# stars; also the language colors) and five heatmap levels (none -> most). Text on a tile is picked for contrast.
+THEMES = {
+    "neon": {"bg": "#0b0b0b", "text": "#f4f1ea", "muted": "#bdbab3", "card": "#1c1c1c",
+             "accents": ["#d4ff3a", "#ff4fb4", "#c8b6ff", "#ff6b1f", "#3340ff"],
+             "heat": ["#16221a", "#0e4429", "#006d32", "#26a641", "#39d353"]},
+    "light": {"bg": "#f4f1ea", "text": "#141414", "muted": "#6b675f", "card": "#e6e0d4",
+              "accents": ["#ffcf3f", "#ff6b8b", "#7c5cff", "#22c3a6", "#1f2bd8"],
+              "heat": ["#e3ddd0", "#9be9a8", "#40c463", "#30a14e", "#216e39"]},
+    "mono": {"bg": "#000000", "text": "#ffffff", "muted": "#9a9a9a", "card": "#161616",
+             "accents": ["#ffffff", "#d4d4d4", "#a3a3a3", "#737373", "#404040"],
+             "heat": ["#161616", "#3a3a3a", "#6b6b6b", "#a8a8a8", "#ffffff"]},
+    "ocean": {"bg": "#06141f", "text": "#e8f6ff", "muted": "#8fb3c7", "card": "#0f2433",
+              "accents": ["#38e8d0", "#3fa9ff", "#a5f3fc", "#2563eb", "#14b8a6"],
+              "heat": ["#0f2433", "#0b4f6c", "#0e7490", "#06b6d4", "#67e8f9"]},
+    "sunset": {"bg": "#1a0f14", "text": "#fff1e6", "muted": "#c9a89a", "card": "#2a1a20",
+               "accents": ["#ffb547", "#ff5e7e", "#ffd6a5", "#ff7a3d", "#9b5de5"],
+               "heat": ["#2a1a20", "#5c2333", "#a3324d", "#ff5e7e", "#ffb547"]},
+}
+DARK, LIGHT = "#0b0b0b", "#f4f1ea"
+
+
+def on(color):
+    """Readable text color on `color` (WCAG relative luminance)."""
+    r, g, b = (int(color[i:i + 2], 16) / 255 for i in (1, 3, 5))
+    lum = sum(k * (c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4) for k, c in zip((0.2126, 0.7152, 0.0722), (r, g, b)))
+    return DARK if lum > 0.18 else LIGHT
+
+
+def mix(a, b, t):
+    """Blend hex color a toward b by t (0..1)."""
+    return "#" + "".join(f"{round(int(a[i:i + 2], 16) * (1 - t) + int(b[i:i + 2], 16) * t):02x}" for i in (1, 3, 5))
 # Font candidates per role, first found wins (Pillow searches the OS font folders: Windows, macOS, Linux).
 DISPLAY = ("ariblk.ttf", "Arial Black.ttf", "DejaVuSans-Bold.ttf")
 BOLD = ("arialbd.ttf", "Arial Bold.ttf", "DejaVuSans-Bold.ttf")
@@ -358,7 +387,7 @@ def spaced(draw, xy, text, f, fill, spacing=6):
         x += draw.textlength(ch, font=f) + spacing
 
 
-def avatar(url, login, size):
+def avatar(url, login, size, T):
     img = None
     if url:
         try:
@@ -366,8 +395,8 @@ def avatar(url, login, size):
         except OSError:
             pass
     if img is None:  # no avatar (demo, offline): initial on a plain tile
-        img = Image.new("RGB", (size, size), "#2a2a2a")
-        ImageDraw.Draw(img).text((size / 2, size / 2), login[:1].upper(), font=font(DISPLAY, 140), fill=PAPER, anchor="mm")
+        img = Image.new("RGB", (size, size), T["card"])
+        ImageDraw.Draw(img).text((size / 2, size / 2), login[:1].upper(), font=font(DISPLAY, round(size * 0.53)), fill=T["text"], anchor="mm")
     img = img.resize((size, size))
     mask = Image.new("L", (size, size), 0)
     ImageDraw.Draw(mask).rounded_rectangle((0, 0, size, size), 44, fill=255)
@@ -407,10 +436,11 @@ LAYOUTS = {
 CAP = 0.75  # cap height of the display font, as a share of its size: used to fit big numbers vertically
 
 
-def render(d, include_private=False, layout="story"):
-    L = LAYOUTS[layout]
+def render(d, include_private=False, layout="story", theme="neon"):
+    L, T = LAYOUTS[layout], THEMES[theme]
+    TEXT, MUTED, A = T["text"], T["muted"], T["accents"]
     s = L["s"]
-    im = Image.new("RGB", L["size"], BG)
+    im = Image.new("RGB", L["size"], T["bg"])
     dr = ImageDraw.Draw(im)
     label, small = font(MONO, round(30 * s)), font(MONO, round(22 * s))
     pad = 37 * s
@@ -426,74 +456,77 @@ def render(d, include_private=False, layout="story"):
     # Header: the pill shows your top repo (by commits), or your repo count if there's none to show
     x0, y0, x1, y1 = L["header"]
     av = y1 - y0
-    img, mask = avatar(d["avatarUrl"], d["login"], av)
+    img, mask = avatar(d["avatarUrl"], d["login"], av, T)
     im.paste(img, (x0, y0), mask)
     tx = x0 + av + pad
-    dr.text((tx, y0 + 0.513 * av), f"My {d['year']}", font=font(DISPLAY, round(0.395 * av)), fill=PAPER, anchor="ls")
+    dr.text((tx, y0 + 0.513 * av), f"My {d['year']}", font=font(DISPLAY, round(0.395 * av)), fill=TEXT, anchor="ls")
     handle = f"@{d['login']}"
     hf = fit(dr, handle, MONO, round(0.152 * av), (x1 - tx) * 0.45)
-    dr.text((tx, y0 + 0.639 * av), handle, font=hf, fill=PAPER)
+    dr.text((tx, y0 + 0.639 * av), handle, font=hf, fill=TEXT)
     top = top_repo(d, include_private)
     pill = f"top: {top}" if top else f"{d['reposOwned']} repos"
     px = tx + dr.textlength(handle, font=hf) + 28 * s
     pf = fit(dr, pill, MONO, round(0.114 * av), x1 - px - 52 * s)
     py0, py1 = y0 + 0.601 * av, y0 + 0.829 * av
-    dr.rounded_rectangle((px, py0, px + dr.textlength(pill, font=pf) + 52 * s, py1), (py1 - py0) / 2, fill=PAPER)
-    dr.text((px + 26 * s, (py0 + py1) / 2), pill, font=pf, fill=INK, anchor="lm")
+    dr.rounded_rectangle((px, py0, px + dr.textlength(pill, font=pf) + 52 * s, py1), (py1 - py0) / 2, fill=TEXT)
+    dr.text((px + 26 * s, (py0 + py1) / 2), pill, font=pf, fill=T["bg"], anchor="lm")
 
     # Contributions tile with monthly bars
     x0, y0, x1, y1 = L["contrib"]
-    dr.rounded_rectangle((x0, y0, x1, y1), 44 * s, fill=LIME)
-    tile_label(x0 + pad, y0 + pad, "CONTRIBUTIONS", INK)
+    dr.rounded_rectangle((x0, y0, x1, y1), 44 * s, fill=A[0])
+    ink = on(A[0])
+    tile_label(x0 + pad, y0 + pad, "CONTRIBUTIONS", ink)
     bar_base, bar_h = y1 - 34 * s, 80 * s
-    big(f"{d['contributions']:,}", x0 + pad, bar_base - bar_h - 46 * s, 150 * s, x1 - x0 - 2 * pad, y0 + pad + 52 * s, INK)
+    big(f"{d['contributions']:,}", x0 + pad, bar_base - bar_h - 46 * s, 150 * s, x1 - x0 - 2 * pad, y0 + pad + 52 * s, ink)
     peak = max(d["months"]) or 1
     step = (x1 - x0 - 2 * pad) / 12
     for i, m in enumerate(d["months"]):
         bx = x0 + pad + i * step
         h = max(8 * s, bar_h * m / peak)
-        dr.rounded_rectangle((bx, bar_base - h, bx + step * 0.78, bar_base), 6 * s, fill=INK if i == d["bestMonth"] else "#8fae1f")
+        dr.rounded_rectangle((bx, bar_base - h, bx + step * 0.78, bar_base), 6 * s, fill=ink if i == d["bestMonth"] else mix(A[0], ink, 0.35))
 
     # Streak tile
     x0, y0, x1, y1 = L["streak"]
-    dr.rounded_rectangle((x0, y0, x1, y1), 44 * s, fill=PINK)
-    tile_label(x0 + pad, y0 + pad, "STREAK", INK)
+    dr.rounded_rectangle((x0, y0, x1, y1), 44 * s, fill=A[1])
+    ink = on(A[1])
+    tile_label(x0 + pad, y0 + pad, "STREAK", ink)
     caption_base = y1 - 34 * s
     if L["streak_squares"]:
         sq = 34 * s
         for i in range(7):
-            dr.rounded_rectangle((x0 + pad + i * 41 * s, y1 - 34 * s - sq, x0 + pad + i * 41 * s + sq, y1 - 34 * s), 8 * s, fill=INK)
+            dr.rounded_rectangle((x0 + pad + i * 41 * s, y1 - 34 * s - sq, x0 + pad + i * 41 * s + sq, y1 - 34 * s), 8 * s, fill=ink)
         caption_base = y1 - 34 * s - sq - 66 * s
-    dr.text((x0 + pad, caption_base), "days in a row", font=fit(dr, "days in a row", BOLD, round(42 * s), x1 - x0 - 2 * pad), fill=INK, anchor="ls")
-    big(str(d["longestStreak"]), x0 + pad, caption_base - 58 * s, 160 * s, x1 - x0 - 2 * pad, y0 + pad + 52 * s, INK)
+    dr.text((x0 + pad, caption_base), "days in a row", font=fit(dr, "days in a row", BOLD, round(42 * s), x1 - x0 - 2 * pad), fill=ink, anchor="ls")
+    big(str(d["longestStreak"]), x0 + pad, caption_base - 58 * s, 160 * s, x1 - x0 - 2 * pad, y0 + pad + 52 * s, ink)
 
     # Best month / best day / stars
-    for key, color, title, value, fg, size in [
-        ("month", LAVENDER, "BEST MONTH", MONTHS[d["bestMonth"]], INK, 64),
-        ("day", ORANGE, "BEST DAY", WEEKDAYS[d["bestWeekday"]], INK, 100),
-        ("stars", BLUE, "STARS", f"{d['stars']:,}", PAPER, 64),
+    for key, color, title, value, size in [
+        ("month", A[2], "BEST MONTH", MONTHS[d["bestMonth"]], 64),
+        ("day", A[3], "BEST DAY", WEEKDAYS[d["bestWeekday"]], 100),
+        ("stars", A[4], "STARS", f"{d['stars']:,}", 64),
     ]:
         x0, y0, x1, y1 = L[key]
         dr.rounded_rectangle((x0, y0, x1, y1), 44 * s, fill=color)
+        fg = on(color)
         tile_label(x0 + pad, y0 + 36 * s, title, fg)
         big(value, x0 + pad, y1 - 42 * s, size * s, x1 - x0 - 2 * pad, y0 + 36 * s + 40 * s, fg)
     x0, y0, x1, y1 = L["stars"]
     cx, cy, r, k = x1 - 63 * s, y0 + 60 * s, 38 * s, 8 * s  # four-point star
-    dr.polygon([(cx, cy - r), (cx + k, cy - k), (cx + r, cy), (cx + k, cy + k), (cx, cy + r), (cx - k, cy + k), (cx - r, cy), (cx - k, cy - k)], fill=PAPER)
+    dr.polygon([(cx, cy - r), (cx + k, cy - k), (cx + r, cy), (cx + k, cy + k), (cx, cy + r), (cx - k, cy + k), (cx - r, cy), (cx - k, cy - k)], fill=on(A[4]))
 
     # Languages
     x0, y0, x1, y1 = L["langs"]
-    tile_label(x0 + 5, y0, "LANGUAGES", PAPER)
+    tile_label(x0 + 5, y0, "LANGUAGES", TEXT)
     langs = d["languages"]
     if langs:
         top_lang = langs[0][0]
-        dr.text((x1 - 8, y0 + 30 * s), top_lang, font=fit(dr, top_lang, DISPLAY, round(48 * s), (x1 - x0) * 0.55), fill=PAPER, anchor="rs")
+        dr.text((x1 - 8, y0 + 30 * s), top_lang, font=fit(dr, top_lang, DISPLAY, round(48 * s), (x1 - x0) * 0.55), fill=TEXT, anchor="rs")
         bw, bh = round(x1 - x0 - 13), round(40 * s)
-        bar = Image.new("RGB", (bw, bh), BG)
+        bar = Image.new("RGB", (bw, bh), T["bg"])
         bd, x, total = ImageDraw.Draw(bar), 0, sum(p for _, p in langs) or 1
         for i, (_, p) in enumerate(langs):
             w = round(bw * p / total) if i < len(langs) - 1 else bw - x
-            bd.rectangle((x, 0, x + w, bh), fill=PALETTE[i])
+            bd.rectangle((x, 0, x + w, bh), fill=A[i])
             x += w
         m = Image.new("L", bar.size, 0)
         ImageDraw.Draw(m).rounded_rectangle((0, 0, bw, bh), 14 * s, fill=255)
@@ -504,8 +537,8 @@ def render(d, include_private=False, layout="story"):
             w = 40 * s + dr.textlength(text, font=lf)
             if x + w > x1 - 8:
                 x, y = x0 + 5, y + 50 * s
-            dr.rounded_rectangle((x, y + 2 * s, x + 26 * s, y + 28 * s), 5 * s, fill=PALETTE[i])
-            dr.text((x + 38 * s, y), text, font=lf, fill=PAPER)
+            dr.rounded_rectangle((x, y + 2 * s, x + 26 * s, y + 28 * s), 5 * s, fill=A[i])
+            dr.text((x + 38 * s, y), text, font=lf, fill=TEXT)
             x += w + 30 * s
 
     # Activity grid
@@ -520,40 +553,39 @@ def render(d, include_private=False, layout="story"):
     cw, ch = (x1 - x0 - (cols - 1) * gap) / cols, (y1 - y0 - (rows - 1) * gap) / rows
     for i, (title, n) in enumerate(stats):
         cx0, cy0 = x0 + (i % cols) * (cw + gap), y0 + (i // cols) * (ch + gap)
-        dr.rounded_rectangle((cx0, cy0, cx0 + cw, cy0 + ch), 24 * s, fill="#1c1c1c")
-        spaced(dr, (cx0 + 22 * s, cy0 + 14 * s), title, small, "#bdbab3", 3 * s)
-        big(compact(n), cx0 + 22 * s, cy0 + ch - 12 * s, 38 * s, cw - 44 * s, cy0 + 14 * s + 30 * s, PAPER)
+        dr.rounded_rectangle((cx0, cy0, cx0 + cw, cy0 + ch), 24 * s, fill=T["card"])
+        spaced(dr, (cx0 + 22 * s, cy0 + 14 * s), title, small, MUTED, 3 * s)
+        big(compact(n), cx0 + 22 * s, cy0 + ch - 12 * s, 38 * s, cw - 44 * s, cy0 + 14 * s + 30 * s, TEXT)
 
     # Peak hour + power level
     tier = [name for floor, name in TIERS if d["contributions"] >= floor][-1]
     hour = f"{d['hours'].index(max(d['hours'])):02d}:00" if any(d["hours"]) else "-"
     for key, title, value in [("peak", "PEAK HOUR", hour), ("power", "POWER LEVEL", tier)]:
         x0, y0, x1, y1 = L[key]
-        dr.rounded_rectangle((x0, y0, x1, y1), 36 * s, outline=PAPER, width=round(4 * s))
-        spaced(dr, (x0 + 30 * s, y0 + 18 * s), title, small, "#bdbab3", 3 * s)
-        big(value, x0 + 30 * s, y1 - 18 * s, 44 * s, x1 - x0 - 60 * s, y0 + 18 * s + 30 * s, PAPER)
+        dr.rounded_rectangle((x0, y0, x1, y1), 36 * s, outline=TEXT, width=round(4 * s))
+        spaced(dr, (x0 + 30 * s, y0 + 18 * s), title, small, MUTED, 3 * s)
+        big(value, x0 + 30 * s, y1 - 18 * s, 44 * s, x1 - x0 - 60 * s, y0 + 18 * s + 30 * s, TEXT)
 
     # Heatmap: one column per week, one row per weekday (Sunday on top, like GitHub)
     x0, y0, x1 = L["heatmap"]
     offset = (date(d["year"], 1, 1).weekday() + 1) % 7
     nonzero = sorted(c for c in d["days"] if c) or [1]
     q = [nonzero[len(nonzero) * k // 4] for k in (1, 2, 3)]
-    greens = ["#16221a", "#0e4429", "#006d32", "#26a641", "#39d353"]
     step = (x1 - x0) / 53
     cell = step * 0.8
     for i, c in enumerate(d["days"]):
         col, row = (i + offset) // 7, (i + offset) % 7
         lvl = 0 if c == 0 else 1 + sum(c >= t for t in q)
         cx0, cy0 = x0 + col * step, y0 + row * step
-        dr.rounded_rectangle((cx0, cy0, cx0 + cell, cy0 + cell), 3 * s, fill=greens[lvl])
+        dr.rounded_rectangle((cx0, cy0, cx0 + cell, cy0 + cell), 3 * s, fill=T["heat"][lvl])
 
     # Footer
     x0, y, x1 = L["footer"]
-    dr.rounded_rectangle((x0, y + 5 * s, x0 + 33 * s, y + 38 * s), 8 * s, fill=PAPER)
-    dr.text((x0 + 55 * s, y), "github wrapped", font=font(MONO, round(38 * s)), fill=PAPER)
+    dr.rounded_rectangle((x0, y + 5 * s, x0 + 33 * s, y + 38 * s), 8 * s, fill=TEXT)
+    dr.text((x0 + 55 * s, y), "github wrapped", font=font(MONO, round(38 * s)), fill=TEXT)
     right = f"WRAPPED {d['year']}"
     rw = sum(dr.textlength(ch, font=label) + 4 * s for ch in right) - 4 * s
-    spaced(dr, (x1 - rw, y + 8 * s), right, label, "#bdbab3", 4 * s)
+    spaced(dr, (x1 - rw, y + 8 * s), right, label, MUTED, 4 * s)
     return im
 
 
@@ -568,14 +600,17 @@ def main():
                    help="allow a private repo's name as the top repo (default: public repos only)")
     p.add_argument("--render-only", action="store_true", help="redraw from the saved data.json without fetching")
     p.add_argument("--square", action="store_true", help="1:1 image (1080x1080) instead of 9:16 (1080x1920)")
+    p.add_argument("--theme", choices=THEMES, default="neon", help="color theme (default: neon)")
     p.add_argument("--demo", action="store_true", help="render made-up data to example.png")
     args = p.parse_args()
     layout, suffix = ("square", "-square") if args.square else ("story", "")
+    if args.theme != "neon":
+        suffix += f"-{args.theme}"
 
     if args.demo:
         out = HERE / f"example{suffix}.png"
         log("Rendering made-up demo data...")
-        render(demo(args.year), layout=layout).save(out)
+        render(demo(args.year), layout=layout, theme=args.theme).save(out)
         print(f"-> {out}")
         return
     data_file = HERE / "data.json"
@@ -591,7 +626,7 @@ def main():
     out = HERE / f"wrapped-{data['year']}{suffix}.png"
     log(f"Rendering {out.name}...")
     try:
-        render(data, args.private_top_repo, layout).save(out)
+        render(data, args.private_top_repo, layout, args.theme).save(out)
     except OSError as e:  # e.g. the image is open in a viewer that locks it
         raise SystemExit(f"error: couldn't write {out.name} ({e.strerror}). Close anything that has it open, "
                          "then run again with --render-only (the data is saved).")
